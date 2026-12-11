@@ -542,7 +542,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
 
         var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
+        let handlerStatus = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
             guard let context, let event else { return OSStatus(eventNotHandledErr) }
             var hotKeyID = EventHotKeyID()
             guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
@@ -555,12 +555,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return noErr
         }, 1, &event, Unmanaged.passUnretained(self).toOpaque(), nil)
-        let result = RegisterEventHotKey(UInt32(kVK_ANSI_X), UInt32(cmdKey | shiftKey),
-                                        EventHotKeyID(signature: 0x4D454F57, id: 1),
-                                        GetApplicationEventTarget(), 0, &hotKey)
-        if result != noErr {
-            captureItem.title = "区域截屏（快捷键被占用）"
-            showError("⌘⇧X 注册失败，请使用菜单栏开始截屏。")
+        if handlerStatus != noErr {
+            // Without the handler the hot key press is swallowed silently, so do not offer capture at all.
+            captureItem.isEnabled = false
+            showError("快捷键事件处理注册失败，截屏已停用。请重启 Meowshot 后重试。")
+        } else {
+            let result = RegisterEventHotKey(UInt32(kVK_ANSI_X), UInt32(cmdKey | shiftKey),
+                                            EventHotKeyID(signature: 0x4D454F57, id: 1),
+                                            GetApplicationEventTarget(), 0, &hotKey)
+            if result != noErr {
+                captureItem.title = "区域截屏（快捷键被占用）"
+                showError("⌘⇧X 注册失败，请使用菜单栏开始截屏。")
+            }
         }
     }
 
