@@ -802,6 +802,33 @@ if CommandLine.arguments.contains("--self-test") {
                  "The clear button must stay enabled so a click cannot fall through to the selection")
     precondition(toolbar.subviews.compactMap { $0 as? NSButton }.allSatisfy { $0.image != nil },
                  "Toolbar buttons must use available SF Symbols instead of titles")
+    // A click outside the selection while a drawing tool is active must keep both the selection
+    // and its annotations. The toolbar action is dispatched through AppKit (which needs an
+    // NSApplication in this process) and mouseDown runs against a synthesized event.
+    let previewToolbar = preview.subviews.compactMap { $0 as? ToolbarView }.first!
+    let arrowButton = previewToolbar.subviews.compactMap { $0 as? NSButton }
+        .first { $0.accessibilityLabel() == "箭头" }
+    guard let arrowButton else { fatalError("Toolbar must expose the arrow drawing tool") }
+    _ = NSApplication.shared
+    guard arrowButton.sendAction(arrowButton.action, to: arrowButton.target) else {
+        fatalError("Clicking the arrow button must dispatch the tool action")
+    }
+    guard previewToolbar.chosenTool == .arrow else { fatalError("The arrow tool must become the active tool") }
+    preview.annotations = [.arrow(from: CGPoint(x: 720, y: 420), to: CGPoint(x: 760, y: 460))]
+    let selectionBeforeOutsideClick = preview.selection.rect
+    let annotationsBeforeOutsideClick = preview.annotations.count
+    let outsideClick = NSEvent.mouseEvent(with: .leftMouseDown, location: CGPoint(x: 100, y: 700),
+                                          modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                                          eventNumber: 0, clickCount: 1, pressure: 1)!
+    preview.mouseDown(with: outsideClick)
+    guard preview.selection.rect == selectionBeforeOutsideClick else {
+        fatalError("Clicking outside the selection with a drawing tool must keep the selection: "
+                   + "\(selectionBeforeOutsideClick) became \(preview.selection.rect)")
+    }
+    guard preview.annotations.count == annotationsBeforeOutsideClick else {
+        fatalError("Clicking outside the selection with a drawing tool must keep the annotations: "
+                   + "\(annotationsBeforeOutsideClick) became \(preview.annotations.count)")
+    }
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = NSGraphicsContext(cgContext: cropContext, flipped: false)
     cropContext.scaleBy(x: 2, y: 2)
