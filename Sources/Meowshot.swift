@@ -318,6 +318,9 @@ final class SelectionView: NSView, NSTextFieldDelegate {
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         commitText()
+        // With a drawing tool active, a click outside the selection is not a resizing gesture:
+        // leave the selection and its annotations untouched.
+        if tool != nil, !selection.rect.contains(point) { return }
         selection.begin(at: point)
         pendingShape = nil
         if selection.rect.isEmpty {
@@ -326,7 +329,7 @@ final class SelectionView: NSView, NSTextFieldDelegate {
             adjustingSelection = true
         } else if tool == nil {
             adjustingSelection = true
-        } else if let tool, selection.rect.contains(point) {
+        } else if let tool {
             adjustingSelection = false
             switch tool {
             case .rectangle, .arrow:
@@ -334,8 +337,6 @@ final class SelectionView: NSView, NSTextFieldDelegate {
             case .text:
                 beginText(at: point)
             }
-        } else {
-            adjustingSelection = true
         }
         layoutToolbar()
         needsDisplay = true
