@@ -2,7 +2,7 @@
 //
 // 证据来源（均为本仓库已检视的文件）：
 //   README.md、Info.plist、build.sh、scripts/setup-signing.sh、
-//   .grill/screenshot-ocr.md、Sources/Meowshot.swift（唯一 Swift 源文件，877 行）
+//   .grill/screenshot-ocr.md、Sources/Meowshot.swift（唯一 Swift 源文件，1052 行）
 //
 // 覆盖说明：
 //   - 仓库没有 AGENTS.md，也没有既有 LikeC4 模型或 likec4.config.json。
@@ -35,36 +35,36 @@ model {
       description 'LSUIElement 菜单栏应用（无 Dock 图标），全部逻辑位于 Sources/Meowshot.swift（Info.plist 的 LSUIElement 与 CFBundleIdentifier local.meowshot.app）。'
 
       menubar = component '菜单栏入口与全局热键' {
-        description 'AppDelegate：NSStatusItem 菜单（区域截屏 / 权限设置 / 退出），用 Carbon RegisterEventHotKey 注册 ⌘⇧X（id 1）与识别期间的 Esc（id 2），并在注册失败或权限缺失时弹出 NSAlert（Sources/Meowshot.swift:513-564、685-700）。'
+        description 'AppDelegate：NSStatusItem 菜单（区域截屏 / 权限设置 / 退出），用 Carbon InstallEventHandler + RegisterEventHotKey 注册 ⌘⇧X（id 1）与识别期间的 Esc（id 2）；事件处理器安装失败时禁用截屏菜单项并弹出 NSAlert（否则按键会被静默吞掉），热键注册失败或权限缺失时同样弹出 NSAlert（Sources/Meowshot.swift:558-604、727-737、783-788）。'
       }
 
       capture = component '屏幕抓取与权限控制' {
-        description 'captureRegion()：CapturePermission 依次尝试 request → settings；通过 CGPreflightScreenCaptureAccess / CGRequestScreenCaptureAccess 查询授权，再用 CGWindowListCreateImage 抓取全部显示器的冻结快照，记录 previousApplication 后打开选区窗口（Sources/Meowshot.swift:501-511、566-625）。'
+        description 'captureRegion()：CapturePermission 依次尝试 request → settings；通过 CGPreflightScreenCaptureAccess / CGRequestScreenCaptureAccess 查询授权，用 desktopUnion 求显示器并集后抓取冻结快照，再交给 beginSelection 记录 previousApplication 并打开选区窗口。抓屏在 macOS 14+ 走 ScreenCaptureKit（SCScreenshotManager），否则回退 CGWindowListCreateImage；isCapturingDesktop 阻止异步抓屏期间重入（Sources/Meowshot.swift:143-175、534-550、606-710）。'
       }
 
       selection = component '选区与标注界面' {
-        description 'SelectionWindow / SelectionView / RegionSelection / ToolbarView / Annotation：全屏覆盖窗口显示冻结快照，拖拽框选、移动/缩放选区，绘制矩形、箭头、文字，⌘Z 撤销、清除全部标注；finish 回调决定取消、复制图片或复制文字（Sources/Meowshot.swift:28-72、81-499）。'
+        description 'SelectionWindow / SelectionView / RegionSelection / ToolbarView / Annotation：全屏覆盖窗口显示冻结快照，拖拽框选、移动/缩放选区，绘制矩形、箭头、文字，⌘Z 撤销、清除全部标注；选中绘制工具时点击选区外不清空选区与标注；finish 回调决定取消、复制图片或复制文字（Sources/Meowshot.swift:28-72、82-141、173-532）。'
       }
 
       output = component '输出与剪贴板写入' {
-        description 'takeScreenshot(image:action:)：图片路径把 CGImage 编码为 PNG 写入 NSPasteboard；文本路径由 TextCaptureState.complete 校验任务 id 与非空文本后写入纯文本；失败/取消时保留原剪贴板（Sources/Meowshot.swift:5-27、627-648）。'
+        description 'takeScreenshot(image:action:)：图片路径把 CGImage 编码为 PNG 写入 NSPasteboard；文本路径由 TextCaptureState.complete 校验任务 id 与非空文本后写入纯文本；失败/取消时保留原剪贴板（Sources/Meowshot.swift:5-27、716-737）。'
       }
 
       ocr = component 'Vision OCR 识别' {
-        description 'recognizeText()：在 .userInitiated 后台队列执行 VNRecognizeTextRequest（accurate，zh-Hans/zh-Hant/en-US，自动检测语言），识别结果按行拼接；TextCaptureState 的 UUID 用于丢弃过期或已取消的结果（Sources/Meowshot.swift:14-27、73-79、650-683）。'
+        description 'recognizeText()：在 .userInitiated 后台队列执行 VNRecognizeTextRequest（accurate，zh-Hans/zh-Hant/en-US，自动检测语言），识别结果按行拼接；TextCaptureState 的 UUID 用于丢弃过期或已取消的结果（Sources/Meowshot.swift:15-27、74-80、739-750）。'
       }
 
       selftest = component '自检入口 --self-test' {
-        description 'CommandLine.arguments 含 --self-test 时执行断言：快捷键映射、剪贴板保护、Retina 像素裁剪、标注撤销/清除、标注渲染方向，以及真实 Vision OCR fixture；不满足即崩溃（Sources/Meowshot.swift:703-877；build.sh --test）。'
+        description 'CommandLine.arguments 含 --self-test 时执行断言：快捷键映射、剪贴板保护、Retina 像素裁剪、标注撤销/清除、标注渲染方向、绘制工具下点击选区外不改变选区与标注、多显示器并集快照合成（点尺寸 = 并集尺寸），以及真实 Vision OCR fixture；不满足即崩溃（Sources/Meowshot.swift:792-1052；build.sh --test）。'
       }
 
       menubar -> capture 'captureRegion()：菜单项或 ⌘⇧X 触发；截图期间禁用菜单项'
       menubar -> ocr 'Esc 热键调用 cancelTextCapture() 取消进行中的识别'
-      capture -> selection '传入冻结快照与 desktopSize，接收 finish(CaptureAction?) 回调'
+      capture -> selection '传入冻结快照，快照点尺寸即 desktopSize（显示器并集），接收 finish(CaptureAction?) 回调'
       selection -> output '按 Enter 交付带标注的 renderedImage；按 ⌘Enter 交付未标注的 croppedImage'
-      output -> ocr '动作为 .text 时把裁剪图交给 recognizeText()（Sources/Meowshot.swift:638-648）'
+      output -> ocr '动作为 .text 时把裁剪图交给 recognizeText()（Sources/Meowshot.swift:726-736）'
       ocr -> output '识别文本通过 textState.complete() 写入剪贴板'
-      selftest -> selection '断言选区拖拽/缩放、裁剪像素、标注撤销与清除、渲染结果'
+      selftest -> selection '断言选区拖拽/缩放、裁剪像素、标注撤销与清除、渲染结果，以及绘制工具下选区外点击不清空选区与标注'
       selftest -> ocr '用生成的图片 fixture 运行真实 OCR 并校验换行'
       selftest -> output '断言成功、失败、取消、空文本时剪贴板内容的保留行为'
     }
@@ -85,34 +85,34 @@ model {
   }
 
   macos = system 'macOS 系统服务' {
-    description 'Meowshot 依赖的 Apple 框架与系统组件，仓库中只有调用点，没有其实现（Sources/Meowshot.swift 仅 import AppKit / Carbon / Vision）。'
+    description 'Meowshot 依赖的 Apple 框架与系统组件，仓库中只有调用点，没有其实现（Sources/Meowshot.swift 仅 import AppKit / Carbon / ScreenCaptureKit / Vision）。'
 
     tcc = component '屏幕录制授权 (TCC)' {
-      description 'CGPreflightScreenCaptureAccess / CGRequestScreenCaptureAccess 查询与申请权限；权限按 App 代码签名锚定（Sources/Meowshot.swift:566-580；README.md 屏幕录制授权一节）。'
+      description 'CGPreflightScreenCaptureAccess / CGRequestScreenCaptureAccess 查询与申请权限；ScreenCaptureKit 抓屏同样受该授权约束，权限按 App 代码签名锚定（Sources/Meowshot.swift:534-550、606-624、774-776；README.md 屏幕录制授权一节）。'
     }
 
-    windowServer = component '屏幕内容 (CGWindowListCreateImage)' {
-      description '以全部显示器并集为范围、.optionOnScreenOnly + kCGNullWindowID + .bestResolution 抓取静态画面，动画/视频内容在选区阶段保持冻结（Sources/Meowshot.swift:581-592）。'
+    windowServer = component '屏幕内容 (ScreenCaptureKit / CGWindowListCreateImage)' {
+      description '两条抓取路径产出同一个冻结帧。macOS 14+：用 SCShareableContent 枚举显示器，按 screen.frame × backingScaleFactor 的原生像素逐个 SCScreenshotManager.captureImage（SCContentFilter + SCStreamConfiguration.showsCursor = false），再由 composedSnapshot 按并集尺寸 × scale 合成，像素第 0 行 = 并集顶部。macOS 13：回退 CGWindowListCreateImage（并集范围 + .optionOnScreenOnly + kCGNullWindowID + .bestResolution）。动画/视频内容在选区阶段保持冻结（Sources/Meowshot.swift:143-175、651-675）。'
     }
 
     pasteboard = component '系统剪贴板 (NSPasteboard)' {
-      description '接受 PNG 图片或纯文本写入；自检期间使用独立剪贴板 NSPasteboard.withUniqueName() 避免影响日常剪贴板（Sources/Meowshot.swift:14-27、627-648、708-710；README.md 测试一节）。'
+      description '接受 PNG 图片或纯文本写入；自检期间使用独立剪贴板 NSPasteboard.withUniqueName() 避免影响日常剪贴板（Sources/Meowshot.swift:5-27、716-737、797-799；README.md 测试一节）。'
     }
 
     vision = component 'Vision 文字识别框架' {
-      description 'VNRecognizeTextRequest + VNImageRequestHandler 在本机执行 OCR，语言列表 zh-Hans / zh-Hant / en-US，结果按行以换行拼接（Sources/Meowshot.swift:73-79）。'
+      description 'VNRecognizeTextRequest + VNImageRequestHandler 在本机执行 OCR，语言列表 zh-Hans / zh-Hant / en-US，结果按行以换行拼接（Sources/Meowshot.swift:74-80）。'
     }
 
     hotkeyService = component 'Carbon 全局热键服务' {
-      description 'InstallEventHandler + RegisterEventHotKey 提供 ⌘⇧X（id 1）与识别期间的 Esc（id 2）热键；注册失败时降级为菜单栏操作（Sources/Meowshot.swift:544-564、636-645）。'
+      description 'InstallEventHandler + RegisterEventHotKey 提供 ⌘⇧X（id 1）与识别期间的 Esc（id 2）热键；InstallEventHandler 失败时禁用截屏菜单项（缺少处理器会让按键被静默吞掉），RegisterEventHotKey 失败时降级为菜单栏操作（Sources/Meowshot.swift:577-604、727-737）。'
     }
 
     systemSettings = component '系统设置面板' {
-      description '通过 x-apple.systempreferences URL 打开“隐私与安全性 → 屏幕与系统音频录制”面板（Sources/Meowshot.swift:685-688）。'
+      description '通过 x-apple.systempreferences URL 打开“隐私与安全性 → 屏幕与系统音频录制”面板（Sources/Meowshot.swift:774-776）。'
     }
 
     frontmostApp = component '前台应用 (NSWorkspace)' {
-      description 'NSWorkspace.shared.frontmostApplication 记录截图前的应用，结束后 activate 回到原应用，便于直接 ⌘V（Sources/Meowshot.swift:593、605-610）。'
+      description 'NSWorkspace.shared.frontmostApplication 记录截图前的应用，结束后 activate 回到原应用，便于直接 ⌘V（Sources/Meowshot.swift:682、699-701）。'
     }
   }
 
@@ -121,7 +121,7 @@ model {
   meowshot.app.menubar -> macos.hotkeyService '注册 ⌘⇧X 与识别期间的 Esc 取消热键'
   meowshot.app.menubar -> macos.systemSettings '权限缺失时打开屏幕录制设置面板'
   meowshot.app.capture -> macos.tcc '查询并申请屏幕录制权限'
-  meowshot.app.capture -> macos.windowServer '抓取冻结的整屏快照'
+  meowshot.app.capture -> macos.windowServer 'macOS 14+ 逐显示器抓取后合成为并集冻结帧，旧系统回退 CGWindowListCreateImage'
   meowshot.app.capture -> macos.frontmostApp '记录并在完成后恢复原前台应用'
   meowshot.app.output -> macos.pasteboard '写入 PNG 图片或纯文本'
   meowshot.app.ocr -> macos.vision '执行 VNRecognizeTextRequest'
