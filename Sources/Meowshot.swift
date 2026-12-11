@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import ScreenCaptureKit
 import Vision
 
 enum CaptureAction {
@@ -136,6 +137,37 @@ struct RegionSelection {
         NSGraphicsContext.restoreGraphicsState()
         return context.makeImage()
     }
+}
+
+/// One display captured at its native pixel size, placed at its AppKit frame (points, bottom-left origin).
+struct DisplayCapture {
+    let frame: CGRect
+    let image: CGImage
+}
+
+func desktopUnion(of frames: [CGRect]) -> CGRect {
+    frames.reduce(CGRect.null) { $0.union($1) }
+}
+
+/// Composes the frozen frame that spans every display. `desktop` is the union of the screen frames
+/// and `scale` is the capture scale, so the result has `desktop.size * scale` pixels and pixel row 0
+/// is the top edge of the union: `RegionSelection` keeps working in points.
+func composedSnapshot(desktop: CGRect, scale: CGFloat, captures: [DisplayCapture]) -> CGImage? {
+    guard !captures.isEmpty, scale > 0, desktop.width >= 1, desktop.height >= 1 else { return nil }
+    let width = Int((desktop.width * scale).rounded())
+    let height = Int((desktop.height * scale).rounded())
+    guard width > 0, height > 0,
+          let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    context.interpolationQuality = .high
+    for capture in captures {
+        context.draw(capture.image, in: CGRect(x: (capture.frame.minX - desktop.minX) * scale,
+                                              y: (capture.frame.minY - desktop.minY) * scale,
+                                              width: capture.frame.width * scale,
+                                              height: capture.frame.height * scale))
+    }
+    return context.makeImage()
 }
 
 final class SelectionWindow: NSWindow {
@@ -521,6 +553,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var recognitionRequest: VNRecognizeTextRequest?
     private var cancelHotKey: EventHotKeyRef?
     private var previousApplication: NSRunningApplication?
+    private var isCapturingDesktop = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -571,7 +604,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func captureRegion() {
-        guard selectionWindow == nil, textState.id == nil else { return }
+        guard selectionWindow == nil, textState.id == nil, !isCapturingDesktop else { return }
         switch permission.action(granted: CGPreflightScreenCaptureAccess()) {
         case .capture:
             break
@@ -588,12 +621,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if alert.runModal() == .alertFirstButtonReturn { openPermissions() }
             return
         }
-        guard let mainScreen = NSScreen.screens.first else { return }
-        let desktop = NSScreen.screens.reduce(CGRect.null) { $0.union($1.frame) }
-        let captureBounds = CGRect(x: desktop.minX, y: mainScreen.frame.maxY - desktop.maxY,
-                                   width: desktop.width, height: desktop.height)
-        guard let snapshot = CGWindowListCreateImage(captureBounds, .optionOnScreenOnly,
-                                                     kCGNullWindowID, .bestResolution) else {
+        let desktop = desktopUnion(of: NSScreen.screens.map(\.frame))
+        guard !desktop.isNull else { return }
+        isCapturingDesktop = true
+        if #available(macOS 14, *) {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let snapshot = await self.screenCaptureKitSnapshot(desktop: desktop)
+                self.isCapturingDesktop = false
+                self.beginSelection(snapshot: snapshot, desktop: desktop)
+            }
+        } else {
+            guard let mainScreen = NSScreen.screens.first else {
+                isCapturingDesktop = false
+                return
+            }
+            let captureBounds = CGRect(x: desktop.minX, y: mainScreen.frame.maxY - desktop.maxY,
+                                       width: desktop.width, height: desktop.height)
+            isCapturingDesktop = false
+            beginSelection(snapshot: CGWindowListCreateImage(captureBounds, .optionOnScreenOnly,
+                                                             kCGNullWindowID, .bestResolution),
+                           desktop: desktop)
+        }
+    }
+
+    /// SCScreenshotManager can only capture one display at a time, so every display is captured at its
+    /// native pixel size and composed into the same frozen frame the window server used to return.
+    @available(macOS 14, *)
+    private func screenCaptureKitSnapshot(desktop: CGRect) async -> CGImage? {
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else {
+            return nil
+        }
+        var screens: [CGDirectDisplayID: NSScreen] = [:]
+        for screen in NSScreen.screens {
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { continue }
+            screens[number.uint32Value] = screen
+        }
+        var captures: [DisplayCapture] = []
+        for display in content.displays {
+            guard let screen = screens[display.displayID] else { continue }
+            let configuration = SCStreamConfiguration()
+            configuration.width = Int((screen.frame.width * screen.backingScaleFactor).rounded())
+            configuration.height = Int((screen.frame.height * screen.backingScaleFactor).rounded())
+            configuration.showsCursor = false
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            guard configuration.width > 0, configuration.height > 0,
+                  let image = try? await SCScreenshotManager.captureImage(contentFilter: filter,
+                                                                         configuration: configuration) else { continue }
+            captures.append(DisplayCapture(frame: screen.frame, image: image))
+        }
+        let scale = NSScreen.screens.map(\.backingScaleFactor).max() ?? 1
+        return composedSnapshot(desktop: desktop, scale: scale, captures: captures)
+    }
+
+    private func beginSelection(snapshot: CGImage?, desktop: CGRect) {
+        guard let snapshot else {
             showError("未能截取屏幕，请检查屏幕录制权限后重试。")
             return
         }
@@ -901,7 +983,66 @@ if CommandLine.arguments.contains("--self-test") {
         from: annotationSource, desktopSize: desktopSize,
         annotations: [.arrow(from: CGPoint(x: 70, y: 70), to: CGPoint(x: 90, y: 90))])!
     precondition(redPixelCount(outsideImage) == 0, "Annotations outside the selection must be clipped")
-    print("PASS: permission flow, selection, frozen Retina crop, rectangle/arrow/text annotations, annotation undo/clear, OCR actions and clipboard success/failure/cancellation")
+    // The frozen snapshot spans the union of every display, and its point size must equal that union so
+    // selection and crop math (which is in points) stays unchanged after the ScreenCaptureKit migration.
+    let screenA = CGRect(x: 0, y: 0, width: 1200, height: 800)
+    let screenB = CGRect(x: 1200, y: 300, width: 800, height: 600)
+    let multiDesktop = desktopUnion(of: [screenA, screenB])
+    guard multiDesktop == CGRect(x: 0, y: 0, width: 2000, height: 900) else {
+        fatalError("The display union must cover every screen: \(multiDesktop)")
+    }
+    func solidImage(width: Int, height: Int, color: CGColor) -> CGImage {
+        let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(color)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()!
+    }
+    // Screen A is captured at 2x with a black band on its last image rows; screen B is plain blue.
+    let screenAContext = CGContext(data: nil, width: 2400, height: 1600, bitsPerComponent: 8, bytesPerRow: 0,
+                                   space: CGColorSpaceCreateDeviceRGB(),
+                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    screenAContext.setFillColor(CGColor(red: 0, green: 1, blue: 0, alpha: 1))
+    screenAContext.fill(CGRect(x: 0, y: 0, width: 2400, height: 1600))
+    screenAContext.setFillColor(CGColor(gray: 0, alpha: 1))
+    screenAContext.fill(CGRect(x: 0, y: 0, width: 2400, height: 100))
+    let captures = [DisplayCapture(frame: screenA, image: screenAContext.makeImage()!),
+                    DisplayCapture(frame: screenB, image: solidImage(width: 1600, height: 1200,
+                                                                    color: CGColor(red: 0, green: 0, blue: 1, alpha: 1)))]
+    guard let multiSnapshot = composedSnapshot(desktop: multiDesktop, scale: 2, captures: captures) else {
+        fatalError("Composing the frozen frame for several displays must succeed")
+    }
+    guard multiSnapshot.width == 4000, multiSnapshot.height == 1800 else {
+        fatalError("The frozen frame must be the display union at the capture scale, got "
+                   + "\(multiSnapshot.width)x\(multiSnapshot.height) for \(multiDesktop) at 2x")
+    }
+    guard CGSize(width: CGFloat(multiSnapshot.width) / 2, height: CGFloat(multiSnapshot.height) / 2)
+            == multiDesktop.size else {
+        fatalError("The snapshot point size must equal the union of all screens: "
+                   + "\(multiSnapshot.width)x\(multiSnapshot.height) is not \(multiDesktop.size) at 2x")
+    }
+    let multiPixels = NSBitmapImageRep(cgImage: multiSnapshot)
+    let screenATop = multiPixels.colorAt(x: 100, y: 300)!.usingColorSpace(.deviceRGB)!
+    let screenABottom = multiPixels.colorAt(x: 100, y: 1750)!.usingColorSpace(.deviceRGB)!
+    guard screenATop.greenComponent > 0.9, screenABottom.redComponent < 0.1 else {
+        fatalError("Screen A must be drawn upright at its own place in the frozen frame")
+    }
+    let screenBPixel = multiPixels.colorAt(x: 3000, y: 300)!.usingColorSpace(.deviceRGB)!
+    guard screenBPixel.blueComponent > 0.9, screenBPixel.redComponent < 0.1 else {
+        fatalError("Screen B must be drawn at its own place in the frozen frame")
+    }
+    precondition(multiPixels.colorAt(x: 3000, y: 1500)!.alphaComponent < 0.01,
+                 "The uncovered part of the display union must stay empty")
+    guard let singleSnapshot = composedSnapshot(desktop: screenA, scale: 2,
+                                                captures: [captures[0]]) else {
+        fatalError("Composing a single display must succeed")
+    }
+    precondition(singleSnapshot.width == 2400 && singleSnapshot.height == 1600,
+                 "A single display must be captured without composition loss")
+    precondition(composedSnapshot(desktop: multiDesktop, scale: 2, captures: []) == nil,
+                 "An empty capture list must not fabricate a snapshot")
+    print("PASS: permission flow, selection, frozen Retina crop, rectangle/arrow/text annotations, annotation undo/clear, OCR actions and clipboard success/failure/cancellation, multi-display frozen snapshot composition")
 } else {
     let app = NSApplication.shared
     let delegate = AppDelegate()
