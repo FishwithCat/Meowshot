@@ -27,7 +27,7 @@ struct TextCaptureState {
 }
 
 enum AnnotationTool: Int {
-    case rectangle, arrow, text
+    case rectangle, arrow, text, mosaic
 }
 
 let annotationFont = NSFont.systemFont(ofSize: 20, weight: .semibold)
@@ -36,6 +36,25 @@ enum Annotation {
     case rectangle(from: CGPoint, to: CGPoint)
     case arrow(from: CGPoint, to: CGPoint)
     case text(String, at: CGPoint)
+    case mosaic(CGRect, CGImage?)
+
+    // Store only the reduced image, so preview, undo and export reuse the same blocks.
+    static func mosaic(in rect: CGRect, snapshot: CGImage, desktopSize: CGSize) -> Annotation {
+        var region = RegionSelection()
+        region.rect = rect
+        let blockSize: CGFloat = 12
+        let width = max(1, Int((rect.width / blockSize).rounded()))
+        let height = max(1, Int((rect.height / blockSize).rounded()))
+        guard let crop = region.croppedImage(from: snapshot, desktopSize: desktopSize),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+            return .mosaic(rect, nil)
+        }
+        context.interpolationQuality = .high
+        context.draw(crop, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return .mosaic(rect, context.makeImage())
+    }
 
     func draw() {
         let color = NSColor.systemRed
@@ -67,6 +86,19 @@ enum Annotation {
             path.stroke()
         case let .text(text, at):
             (text as NSString).draw(at: at, withAttributes: [.font: annotationFont, .foregroundColor: color])
+        case let .mosaic(rect, blocks):
+            guard let context = NSGraphicsContext.current?.cgContext else { return }
+            context.saveGState()
+            context.setShouldAntialias(false)
+            if let blocks {
+                context.interpolationQuality = .none
+                context.draw(blocks, in: rect)
+            } else {
+                // Keep the region covered even if the bitmap could not be created.
+                context.setFillColor(CGColor(gray: 0.4, alpha: 1))
+                context.fill(rect)
+            }
+            context.restoreGState()
         }
     }
 }
@@ -214,15 +246,16 @@ final class ToolbarView: NSView {
             for (index, button) in buttons.enumerated() { button.isChosen = tools[index] == chosenTool }
         }
     }
-    private let tools: [AnnotationTool?] = [nil, .rectangle, .arrow, .text]
+    private let tools: [AnnotationTool?] = [nil, .rectangle, .arrow, .text, .mosaic]
     private var buttons: [ToolButton] = []
     private var clearButton: ToolButton?
 
     override init(frame frameRect: NSRect) {
-        super.init(frame: NSRect(x: 0, y: 0, width: 190, height: 34))
-        let names = ["鼠标", "框选", "箭头", "文字"]
-        let symbols = ["cursorarrow", "rectangle", "arrow.up.right", "textformat"]
-        let tips = ["调整截图范围（拖动内部移动，拖动边缘缩放）", "绘制矩形框", "绘制箭头", "输入文字"]
+        let clearX = 8 + tools.count * 36
+        super.init(frame: NSRect(x: 0, y: 0, width: clearX + 38, height: 34))
+        let names = ["鼠标", "框选", "箭头", "文字", "马赛克"]
+        let symbols = ["cursorarrow", "rectangle", "arrow.up.right", "textformat", "square.grid.3x3.fill"]
+        let tips = ["调整截图范围（拖动内部移动，拖动边缘缩放）", "绘制矩形框", "绘制箭头", "输入文字", "拖动框选马赛克区域"]
         for index in names.indices {
             let button = ToolButton(frame: NSRect(x: 4 + index * 36, y: 3, width: 34, height: 28))
             button.isBordered = false
@@ -241,7 +274,7 @@ final class ToolbarView: NSView {
             addSubview(button)
             buttons.append(button)
         }
-        let clear = ToolButton(frame: NSRect(x: 152, y: 3, width: 34, height: 28))
+        let clear = ToolButton(frame: NSRect(x: clearX, y: 3, width: 34, height: 28))
         clear.isBordered = false
         clear.focusRingType = .none
         clear.setButtonType(.momentaryChange)
@@ -284,14 +317,15 @@ final class ToolbarView: NSView {
 }
 
 final class SelectionView: NSView, NSTextFieldDelegate {
-    var snapshot: NSImage?
+    var snapshot: CGImage?
     var selection = RegionSelection()
     var annotations: [Annotation] = [] {
         didSet { toolbar.canClear = !annotations.isEmpty }
     }
     var finish: ((CaptureAction?) -> Void)?
     private(set) var tool: AnnotationTool?
-    private var pendingShape: (kind: AnnotationTool, start: CGPoint, end: CGPoint)?
+    private var dragStart: CGPoint?
+    private var pendingShape: Annotation?
     private var adjustingSelection = false
     private var textField: NSTextField?
     private var annotationHistory: [[Annotation]] = []
@@ -312,7 +346,12 @@ final class SelectionView: NSView, NSTextFieldDelegate {
     override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
 
     override func draw(_ dirtyRect: NSRect) {
-        snapshot?.draw(in: bounds, from: .zero, operation: .copy, fraction: 1)
+        if let snapshot, let context = NSGraphicsContext.current?.cgContext {
+            context.saveGState()
+            context.setBlendMode(.copy)
+            context.draw(snapshot, in: bounds)
+            context.restoreGState()
+        }
         let shade = NSBezierPath(rect: bounds)
         shade.appendRect(selection.rect)
         shade.windingRule = .evenOdd
@@ -333,15 +372,15 @@ final class SelectionView: NSView, NSTextFieldDelegate {
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(rect: selection.rect).addClip()
             for annotation in annotations { annotation.draw() }
-            if let pendingShape {
-                switch pendingShape.kind {
-                case .rectangle:
-                    Annotation.rectangle(from: pendingShape.start, to: pendingShape.end).draw()
-                case .arrow:
-                    Annotation.arrow(from: pendingShape.start, to: pendingShape.end).draw()
-                case .text:
-                    break
-                }
+            pendingShape?.draw()
+            if case let .mosaic(rect, _) = pendingShape {
+                // Show the drag extent even over a solid background.
+                let outline = NSBezierPath(rect: rect)
+                NSColor.black.setStroke()
+                outline.stroke()
+                outline.setLineDash([4, 4], count: 2, phase: 0)
+                NSColor.white.setStroke()
+                outline.stroke()
             }
             NSGraphicsContext.restoreGraphicsState()
         }
@@ -354,6 +393,7 @@ final class SelectionView: NSView, NSTextFieldDelegate {
         // leave the selection and its annotations untouched.
         if tool != nil, !selection.rect.contains(point) { return }
         selection.begin(at: point)
+        dragStart = nil
         pendingShape = nil
         if selection.rect.isEmpty {
             if !annotations.isEmpty { recordAnnotations() }
@@ -364,8 +404,8 @@ final class SelectionView: NSView, NSTextFieldDelegate {
         } else if let tool {
             adjustingSelection = false
             switch tool {
-            case .rectangle, .arrow:
-                pendingShape = (tool, point, point)
+            case .rectangle, .arrow, .mosaic:
+                dragStart = point
             case .text:
                 beginText(at: point)
             }
@@ -379,32 +419,43 @@ final class SelectionView: NSView, NSTextFieldDelegate {
         if adjustingSelection {
             selection.drag(to: point, within: bounds)
             layoutToolbar()
-        } else if var shape = pendingShape {
-            shape.end = point
-            pendingShape = shape
+        } else if let dragStart, let tool {
+            pendingShape = shape(for: tool, from: dragStart, to: point)
         }
         needsDisplay = true
     }
 
-    override func mouseUp(with event: NSEvent) {
+    private func shape(for tool: AnnotationTool, from start: CGPoint, to end: CGPoint) -> Annotation? {
+        let dx = end.x - start.x, dy = end.y - start.y
+        switch tool {
+        case .rectangle:
+            guard abs(dx) >= 4, abs(dy) >= 4 else { return nil }
+            return .rectangle(from: start, to: end)
+        case .arrow:
+            guard hypot(dx, dy) >= 4 else { return nil }
+            return .arrow(from: start, to: end)
+        case .mosaic:
+            let rect = CGRect(origin: start, size: CGSize(width: dx, height: dy)).standardized
+                .intersection(selection.rect)
+            guard let snapshot, rect.width >= 4, rect.height >= 4 else { return nil }
+            return .mosaic(in: rect, snapshot: snapshot, desktopSize: bounds.size)
+        case .text:
+            return nil
+        }
+    }
+
+    private func commitShape() {
+        dragStart = nil
         if let shape = pendingShape {
-            switch shape.kind {
-            case .rectangle:
-                if abs(shape.end.x - shape.start.x) >= 4, abs(shape.end.y - shape.start.y) >= 4 {
-                    recordAnnotations()
-                    annotations.append(.rectangle(from: shape.start, to: shape.end))
-                }
-            case .arrow:
-                if hypot(shape.end.x - shape.start.x, shape.end.y - shape.start.y) >= 4 {
-                    recordAnnotations()
-                    annotations.append(.arrow(from: shape.start, to: shape.end))
-                }
-            case .text:
-                break
-            }
+            recordAnnotations()
+            annotations.append(shape)
             pendingShape = nil
             needsDisplay = true
         }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        commitShape()
         adjustingSelection = false
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKey()
@@ -415,12 +466,16 @@ final class SelectionView: NSView, NSTextFieldDelegate {
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { finish?(nil) }
         else if let action = CaptureAction.confirmation(keyCode: event.keyCode, modifiers: event.modifierFlags),
-                selection.rect.width >= 1, selection.rect.height >= 1 { finish?(action) }
+                selection.rect.width >= 1, selection.rect.height >= 1 {
+            commitShape()
+            finish?(action)
+        }
     }
 
     private func select(_ newTool: AnnotationTool?) {
         commitText()
         tool = newTool
+        dragStart = nil
         pendingShape = nil
         adjustingSelection = false
         window?.makeFirstResponder(self)
@@ -688,9 +743,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.level = .screenSaver
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         let view = SelectionView(frame: CGRect(origin: .zero, size: desktop.size))
-        view.snapshot = NSImage(cgImage: snapshot, size: desktop.size)
+        view.snapshot = snapshot
         view.setAccessibilityLabel("截图选区")
-        view.setAccessibilityHelp("拖动选区内部移动，拖动边缘调整大小。工具条可切回鼠标调整选区，或绘制矩形框、箭头和文字；清除按钮删除全部标注，Command Z 撤销上一笔。Return 复制图片，Command Return 复制文字，Escape 取消。")
+        view.setAccessibilityHelp("拖动选区内部移动，拖动边缘调整大小。工具条可切回鼠标调整选区，或添加矩形框、箭头、文字和马赛克。清除按钮删除全部标注，Command Z 撤销上一笔。Return 复制图片，Command Return 复制原图文字，Escape 取消。")
         view.finish = { [weak self, weak view] action in
             guard let self, let view else { return }
             self.selectionWindow?.close()
@@ -872,7 +927,7 @@ if CommandLine.arguments.contains("--self-test") {
     let preview = SelectionView(frame: bounds)
     precondition(preview.subviews.compactMap { $0 as? ToolbarView }.first?.isHidden == true,
                  "Toolbar must stay hidden until a selection exists")
-    preview.snapshot = NSImage(cgImage: frozen, size: bounds.size)
+    preview.snapshot = frozen
     preview.selection = selection
     let keptSelection = preview.selection.rect
     preview.annotations = [.arrow(from: CGPoint(x: 20, y: 30), to: CGPoint(x: 55, y: 30))]
@@ -983,6 +1038,52 @@ if CommandLine.arguments.contains("--self-test") {
         from: annotationSource, desktopSize: desktopSize,
         annotations: [.arrow(from: CGPoint(x: 70, y: 70), to: CGPoint(x: 90, y: 90))])!
     precondition(redPixelCount(outsideImage) == 0, "Annotations outside the selection must be clipped")
+
+    let mosaicView = SelectionView(frame: CGRect(origin: .zero, size: desktopSize))
+    mosaicView.snapshot = annotationSource
+    mosaicView.selection = annotatedSelection
+    let mosaicToolbar = mosaicView.subviews.compactMap { $0 as? ToolbarView }.first!
+    let mosaicButton = mosaicToolbar.subviews.compactMap { $0 as? NSButton }
+        .first { $0.accessibilityLabel() == "马赛克" }!
+    precondition(mosaicButton.sendAction(mosaicButton.action, to: mosaicButton.target))
+    precondition(mosaicView.tool == .mosaic)
+    func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: y), modifierFlags: [], timestamp: 0,
+                          windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+    }
+    mosaicView.mouseDown(with: mouse(.leftMouseDown, 46, 53))
+    mosaicView.mouseDragged(with: mouse(.leftMouseDragged, 2, 17))
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: annotationContext, flipped: false)
+    annotationContext.scaleBy(x: 2, y: 2)
+    mosaicView.draw(mosaicView.bounds)
+    NSGraphicsContext.restoreGraphicsState()
+    let livePreview = NSBitmapImageRep(cgImage: annotationContext.makeImage()!)
+    mosaicView.mouseUp(with: mouse(.leftMouseUp, 2, 17))
+    guard case let .mosaic(mask, blocks?) = mosaicView.annotations.first else {
+        fatalError("A reverse drag must create a mosaic from the frozen snapshot")
+    }
+    precondition(mask == CGRect(x: 10, y: 17, width: 36, height: 36), "Clip the mosaic to the selection")
+    precondition(blocks.width == 3 && blocks.height == 3, "Block size must be in points on Retina")
+    let mosaicImage = annotatedSelection.renderedImage(from: annotationSource, desktopSize: desktopSize,
+                                                       annotations: mosaicView.annotations)!
+    let mosaicPixels = NSBitmapImageRep(cgImage: mosaicImage)
+    func red(_ rep: NSBitmapImageRep, _ x: Int, _ y: Int) -> CGFloat {
+        rep.colorAt(x: x, y: y)!.usingColorSpace(.deviceRGB)!.redComponent
+    }
+    // The bottom block straddles the black band's lower edge at desktop y = 20.
+    let bottomBlock = red(mosaicPixels, 10, 70)
+    precondition(bottomBlock < 0.9 && red(mosaicPixels, 10, 82) == bottomBlock,
+                 "The block must replace both black and white pixels with one color")
+    precondition(red(mosaicPixels, 10, 30) > 0.99, "The mosaic must stay upright")
+    precondition(red(mosaicPixels, 84, 70) < 0.01 && red(mosaicPixels, 84, 82) > 0.99,
+                 "Pixels outside the mosaic must stay untouched")
+    precondition(red(livePreview, 30, 150) == bottomBlock, "Preview and copy must use the same pixels")
+    mosaicView.clearAnnotations()
+    precondition(mosaicView.annotations.isEmpty && mosaicView.undoAnnotation())
+    precondition(mosaicView.annotations.count == 1 && mosaicView.undoAnnotation())
+    precondition(mosaicView.annotations.isEmpty && mosaicView.selection.rect == annotatedSelection.rect)
+
     // The frozen snapshot spans the union of every display, and its point size must equal that union so
     // selection and crop math (which is in points) stays unchanged after the ScreenCaptureKit migration.
     let screenA = CGRect(x: 0, y: 0, width: 1200, height: 800)
@@ -1042,7 +1143,7 @@ if CommandLine.arguments.contains("--self-test") {
                  "A single display must be captured without composition loss")
     precondition(composedSnapshot(desktop: multiDesktop, scale: 2, captures: []) == nil,
                  "An empty capture list must not fabricate a snapshot")
-    print("PASS: permission flow, selection, frozen Retina crop, rectangle/arrow/text annotations, annotation undo/clear, OCR actions and clipboard success/failure/cancellation, multi-display frozen snapshot composition")
+    print("PASS: permission flow, selection, frozen Retina crop, rectangle/arrow/text/mosaic annotations, annotation undo/clear, OCR actions and clipboard success/failure/cancellation, multi-display frozen snapshot composition")
 } else {
     let app = NSApplication.shared
     let delegate = AppDelegate()
